@@ -23,6 +23,7 @@ final class LocalServer implements AutoCloseable {
         TimeUnit.SECONDS, new ArrayBlockingQueue<>(3));
     private final ScheduledExecutorService expiry = Executors.newSingleThreadScheduledExecutor();
     private final ServerSocket server;
+    private final Thread acceptThread;
     private volatile byte[] latest;
 
     LocalServer(InetAddress address, int prefix, long durationMillis) throws IOException {
@@ -45,9 +46,9 @@ final class LocalServer implements AutoCloseable {
             expiry.shutdownNow();
             throw e;
         }
-        Thread t = new Thread(this::accept, "localcam-accept");
-        t.setDaemon(true);
-        t.start();
+        acceptThread = new Thread(this::accept, "localcam-accept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
         expiry.schedule(this::close, durationMillis, TimeUnit.MILLISECONDS);
     }
     static boolean isPrivate(InetAddress address) {
@@ -77,6 +78,8 @@ final class LocalServer implements AutoCloseable {
             catch (IOException e) { break; }
             if (!sameSubnet(address, s.getInetAddress(), prefix) || !isActive()) { closeQuietly(s); continue; }
             sockets.add(s);
+            // Stop may race with an accepted socket. Never queue it if the session ended.
+            if (!isActive()) { sockets.remove(s); closeQuietly(s); continue; }
             try { pool.execute(() -> serve(s)); }
             catch (RejectedExecutionException e) { sockets.remove(s); closeQuietly(s); }
         }
@@ -150,10 +153,16 @@ final class LocalServer implements AutoCloseable {
         } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         finally { if (claimed) viewing.set(false); sockets.remove(socket); }
     }
-    @Override public void close() {
+    @Override public synchronized void close() {
         if (!closed.compareAndSet(false, true)) return;
         latest = null;
         try { server.close(); } catch (IOException ignored) {}
+        // Wait for a blocked accept to unwind: the listener must really close
+        // before Stop returns. Joining also prevents late socket registration.
+        if (Thread.currentThread() != acceptThread) {
+            try { acceptThread.join(1000); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
         for (Socket s : sockets) closeQuietly(s);
         sockets.clear();
         pool.shutdownNow();
